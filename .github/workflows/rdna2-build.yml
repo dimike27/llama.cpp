@@ -1,0 +1,139 @@
+
+name: RDNA2 Optimized Windows Vulkan
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+
+    env:
+      VULKAN_VERSION: 1.4.357.0
+
+    steps:
+      - name: Checkout llama.cpp b13800
+        uses: actions/checkout@v6
+        with:
+          repository: ggml-org/llama.cpp
+          ref: b13800
+          fetch-depth: 0
+
+      - name: Apply RDNA2 patches
+        shell: pwsh
+        run: |
+          git config user.name "RDNA2 Build"
+          git config user.email "rdna2@localhost"
+
+          $report = "$env:RUNNER_TEMP\PATCHES.txt"
+          "Base: b13800" | Set-Content $report
+
+          $patches = @(
+            @{
+              Name = "Flash-Attention-Fix"
+              Url = "https://github.com/kbertalan/llama.cpp/commit/bfd7a5983.patch"
+              Required = $true
+            },
+            @{
+              Name = "TG128"
+              Url = "https://accursedgalaxy.github.io/vk-evolve/results/llama-tg128-rdna2.patch"
+              Required = $false
+            },
+            @{
+              Name = "Prefill"
+              Url = "https://accursedgalaxy.github.io/vk-evolve/results/llama-prefill-rdna2.patch"
+              Required = $false
+            },
+            @{
+              Name = "MoE"
+              Url = "https://accursedgalaxy.github.io/vk-evolve/results/llama-moe-rdna2.patch"
+              Required = $false
+            }
+          )
+
+          foreach ($patch in $patches) {
+            $file = "$env:RUNNER_TEMP\$($patch.Name).patch"
+            curl.exe -fL --retry 2 $patch.Url -o $file
+
+            if ($LASTEXITCODE -ne 0) {
+              "$($patch.Name): DOWNLOAD FAILED" | Add-Content $report
+              if ($patch.Required) { throw "Required patch missing" }
+              continue
+            }
+
+            git apply --3way --include="ggml/src/ggml-vulkan/*" $file
+
+            if ($LASTEXITCODE -ne 0) {
+              git reset --hard HEAD
+              "$($patch.Name): NOT COMPATIBLE" | Add-Content $report
+              if ($patch.Required) { throw "Required patch failed" }
+              continue
+            }
+
+            git add -A
+            git commit -m "RDNA2: $($patch.Name)"
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Patch commit failed"
+            }
+
+            "$($patch.Name): APPLIED" | Add-Content $report
+          }
+
+          Get-Content $report
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\VulkanSDK.exe"
+
+          curl.exe -fL `
+            "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe" `
+            -o $installer
+
+          if ($LASTEXITCODE -ne 0) { throw "SDK download failed" }
+
+          & $installer --accept-licenses --default-answer --confirm-command install
+
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\${env:VULKAN_VERSION}\bin"
+
+      - name: Install build tools
+        shell: pwsh
+        run: |
+          choco install ninja -y
+          choco install llvm --version=22.1.8 -y
+          Add-Content $env:GITHUB_PATH "C:\Program Files\LLVM\bin"
+
+      - name: Compile Windows Vulkan
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DCMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake ^
+            -DLLAMA_BUILD_BORINGSSL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_CPU_ALL_VARIANTS=ON ^
+            -DGGML_OPENMP=ON ^
+            -DGGML_OPENMP_FETCH=ON ^
+            -DGGML_VULKAN=ON
+
+          if errorlevel 1 exit /b 1
+
+          cmake --build build --config Release
+
+      - name: Prepare package
+        shell: pwsh
+        run: |
+          Copy-Item "$env:RUNNER_TEMP\PATCHES.txt" "build\bin\Release\PATCHES.txt"
+
+      - name: Upload finished build
+        uses: actions/upload-artifact@v7
+        with:
+          name: llama-b13800-RDNA2-Optimized
+          path: build/bin/Release/
