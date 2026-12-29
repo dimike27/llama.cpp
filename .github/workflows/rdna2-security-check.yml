@@ -36,6 +36,7 @@ jobs:
           Update-MpSignature
 
       - name: Verify Microsoft Defender
+        if: always()
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
