@@ -38,11 +38,6 @@ jobs:
               Required = $true
             },
             @{
-              Name = "TG128"
-              Url = "https://accursedgalaxy.github.io/vk-evolve/results/llama-tg128-rdna2.patch"
-              Required = $false
-            },
-            @{
               Name = "Prefill"
               Url = "https://accursedgalaxy.github.io/vk-evolve/results/llama-prefill-rdna2.patch"
               Required = $false
@@ -84,6 +79,80 @@ jobs:
           }
 
           Get-Content $report
+
+      - name: Port TG128 for b13800
+        shell: pwsh
+        run: |
+          $path = (Resolve-Path "ggml/src/ggml-vulkan/ggml-vulkan.cpp").Path
+          $src = [IO.File]::ReadAllText($path).Replace("`r`n","`n")
+
+          function Edit-Function($source, $name, $old, $new) {
+            $start = $source.IndexOf($name)
+            if ($start -lt 0) { throw "Function not found: $name" }
+
+            $end = $source.IndexOf("`n}", $start)
+            if ($end -lt 0) { throw "Function end not found" }
+
+            $body = $source.Substring($start, $end - $start)
+            $old = $old.Replace("`r`n","`n")
+            $new = $new.Replace("`r`n","`n")
+
+            if ([regex]::Matches($body,[regex]::Escape($old)).Count -ne 1) {
+              throw "TG128 source mismatch"
+            }
+
+            return $source.Substring(0,$start) +
+              $body.Replace($old,$new) +
+              $source.Substring($end)
+          }
+
+          $old = '    const size_t dst_idx = d_type == GGML_TYPE_BF16;'
+
+          $new = @'
+              if (getenv("GGML_VK_RDNA2_TG128") &&
+                  atoi(getenv("GGML_VK_RDNA2_TG128")) == 1 &&
+                  ctx->device->architecture == vk_device_architecture::AMD_RDNA2 &&
+                  m <= 4096 && k >= 4096) {
+                  dmmv_wg = DMMV_WG_SIZE_LARGE;
+              }
+
+              const size_t dst_idx = d_type == GGML_TYPE_BF16;
+          '@
+
+          $src = Edit-Function $src `
+            "static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(" `
+            $old $new
+
+          $old = @'
+              case VK_VENDOR_ID_AMD:
+                  if (k < 2048) {
+          '@
+
+          $new = @'
+              case VK_VENDOR_ID_AMD:
+                  if (getenv("GGML_VK_RDNA2_TG128") &&
+                      atoi(getenv("GGML_VK_RDNA2_TG128")) == 1 &&
+                      device->architecture == vk_device_architecture::AMD_RDNA2 &&
+                      (k < 4096 || src0_type == GGML_TYPE_Q4_K)) {
+                      return false;
+                  }
+                  if (k < 2048) {
+          '@
+
+          $src = Edit-Function $src `
+            "static bool ggml_vk_should_use_mmvq(" `
+            $old $new
+
+          [IO.File]::WriteAllText($path,$src,[Text.UTF8Encoding]::new($false))
+
+          git diff --check
+          if ($LASTEXITCODE -ne 0) { throw "Patch validation failed" }
+
+          git add $path
+          git commit -m "RDNA2: port TG128 with runtime toggle"
+          if ($LASTEXITCODE -ne 0) { throw "Commit failed" }
+
+          "TG128 port: APPLIED" | Add-Content "$env:RUNNER_TEMP\PATCHES.txt"
 
       - name: Install Vulkan SDK
         shell: pwsh
@@ -135,5 +204,5 @@ jobs:
       - name: Upload finished build
         uses: actions/upload-artifact@v7
         with:
-          name: llama-b13800-RDNA2-Optimized
+          name: llama-b13800-RDNA2-Optimized-TG128
           path: build/bin/Release/
