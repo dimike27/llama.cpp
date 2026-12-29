@@ -1,8 +1,12 @@
-
 name: RDNA2 Optimized Windows Vulkan
 
 on:
   workflow_dispatch:
+    inputs:
+      compile:
+        description: "Compile binaries (only after security review)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -21,84 +25,88 @@ jobs:
           repository: ggml-org/llama.cpp
           ref: b13800
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Apply RDNA2 patches
+      - name: Apply Flash Attention fix
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
           git config user.name "RDNA2 Build"
           git config user.email "rdna2@localhost"
 
-          $report = "$env:RUNNER_TEMP\PATCHES.txt"
-          "Base: b13800" | Set-Content $report
+          $base = git rev-parse HEAD
 
-          $patches = @(
-            @{
-              Name = "Flash-Attention-Fix"
-              Url = "https://github.com/kbertalan/llama.cpp/commit/bfd7a5983.patch"
-              Required = $true
-            },
-            @{
-              Name = "Prefill"
-              Url = "https://accursedgalaxy.github.io/vk-evolve/results/llama-prefill-rdna2.patch"
-              Required = $false
-            },
-            @{
-              Name = "MoE"
-              Url = "https://accursedgalaxy.github.io/vk-evolve/results/llama-moe-rdna2.patch"
-              Required = $false
-            }
-          )
-
-          foreach ($patch in $patches) {
-            $file = "$env:RUNNER_TEMP\$($patch.Name).patch"
-            curl.exe -fL --retry 2 $patch.Url -o $file
-
-            if ($LASTEXITCODE -ne 0) {
-              "$($patch.Name): DOWNLOAD FAILED" | Add-Content $report
-              if ($patch.Required) { throw "Required patch missing" }
-              continue
-            }
-
-            git apply --3way --include="ggml/src/ggml-vulkan/*" $file
-
-            if ($LASTEXITCODE -ne 0) {
-              git reset --hard HEAD
-              "$($patch.Name): NOT COMPATIBLE" | Add-Content $report
-              if ($patch.Required) { throw "Required patch failed" }
-              continue
-            }
-
-            git add -A
-            git commit -m "RDNA2: $($patch.Name)"
-
-            if ($LASTEXITCODE -ne 0) {
-              throw "Patch commit failed"
-            }
-
-            "$($patch.Name): APPLIED" | Add-Content $report
+          if (-not $base.StartsWith("3234c400b")) {
+            throw "Unexpected base commit"
           }
 
-          Get-Content $report
+          $report = "$env:RUNNER_TEMP\PATCHES.txt"
+          "Base: b13800" | Set-Content $report
+          "Commit: $base" | Add-Content $report
 
-      - name: Port TG128 for b13800
+          $file = "$env:RUNNER_TEMP\flash-attention.patch"
+
+          curl.exe -fL --retry 2 `
+            "https://github.com/kbertalan/llama.cpp/commit/bfd7a5983.patch" `
+            -o $file
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Patch download failed"
+          }
+
+          $hash = (Get-FileHash $file -Algorithm SHA256).Hash
+          "FA patch SHA256: $hash" | Add-Content $report
+
+          git apply --3way --include="ggml/src/ggml-vulkan/*" $file
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Flash Attention patch failed"
+          }
+
+          git diff --cached --check
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Patch validation failed"
+          }
+
+          git add -A
+          git commit -m "RDNA2: Flash Attention fix"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Commit failed"
+          }
+
+          "Flash-Attention: APPLIED" | Add-Content $report
+
+      - name: Port TG128 and Split-K
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
           $path = (Resolve-Path "ggml/src/ggml-vulkan/ggml-vulkan.cpp").Path
           $src = [IO.File]::ReadAllText($path).Replace("`r`n","`n")
 
           function Edit-Function($source, $name, $old, $new) {
             $start = $source.IndexOf($name)
-            if ($start -lt 0) { throw "Function not found: $name" }
+
+            if ($start -lt 0) {
+              throw "Function not found: $name"
+            }
 
             $end = $source.IndexOf("`n}", $start)
-            if ($end -lt 0) { throw "Function end not found" }
+
+            if ($end -lt 0) {
+              throw "Function end not found"
+            }
 
             $body = $source.Substring($start, $end - $start)
+
             $old = $old.Replace("`r`n","`n")
             $new = $new.Replace("`r`n","`n")
 
             if ([regex]::Matches($body,[regex]::Escape($old)).Count -ne 1) {
-              throw "TG128 source mismatch"
+              throw "Source mismatch: $name"
             }
 
             return $source.Substring(0,$start) +
@@ -143,18 +151,89 @@ jobs:
             "static bool ggml_vk_should_use_mmvq(" `
             $old $new
 
-          [IO.File]::WriteAllText($path,$src,[Text.UTF8Encoding]::new($false))
+          $old = @'
+              const bool rdna = ctx->device->architecture == AMD_RDNA3 || ctx->device->architecture == AMD_RDNA4;
+          '@
+
+          $new = @'
+              const bool rdna2_split_k =
+                  ctx->device->architecture == AMD_RDNA2 &&
+                  getenv("GGML_VK_RDNA2_SPLIT_K") &&
+                  atoi(getenv("GGML_VK_RDNA2_SPLIT_K")) == 1;
+
+              const bool rdna = rdna2_split_k ||
+                  ctx->device->architecture == AMD_RDNA3 ||
+                  ctx->device->architecture == AMD_RDNA4;
+          '@
+
+          $src = Edit-Function $src `
+            "static uint32_t ggml_vk_guess_split_k(" `
+            $old $new
+
+          $old = @'
+                      } else if ((ctx->device->architecture == AMD_RDNA3 || ctx->device->architecture == AMD_RDNA4) &&
+          '@
+
+          $new = @'
+                      } else if (rdna2_split_k &&
+                                 m_tiles * n_tiles <= ctx->device->shader_core_count) {
+                          split_k = k >= 4096 ? 3 : 2;
+                      } else if (rdna &&
+          '@
+
+          $src = Edit-Function $src `
+            "static uint32_t ggml_vk_guess_split_k(" `
+            $old $new
+
+          [IO.File]::WriteAllText(
+            $path,$src,[Text.UTF8Encoding]::new($false)
+          )
 
           git diff --check
-          if ($LASTEXITCODE -ne 0) { throw "Patch validation failed" }
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Patch validation failed"
+          }
 
           git add $path
-          git commit -m "RDNA2: port TG128 with runtime toggle"
-          if ($LASTEXITCODE -ne 0) { throw "Commit failed" }
+          git commit -m "RDNA2: TG128 and Split-K runtime toggles"
 
-          "TG128 port: APPLIED" | Add-Content "$env:RUNNER_TEMP\PATCHES.txt"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Commit failed"
+          }
+
+          $report = "$env:RUNNER_TEMP\PATCHES.txt"
+
+          "TG128: APPLIED" | Add-Content $report
+          "Split-K: APPLIED" | Add-Content $report
+          "Full Prefill: NOT INCLUDED" | Add-Content $report
+          "MoE: NOT INCLUDED" | Add-Content $report
+
+          Get-Content $report
+
+      - name: Source review
+        shell: pwsh
+        run: |
+          git diff --check 3234c400b HEAD
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Final source validation failed"
+          }
+
+          git diff --stat 3234c400b HEAD
+          git diff 3234c400b HEAD |
+            Set-Content "$env:RUNNER_TEMP\SOURCE-DIFF.txt"
+
+      - name: Upload source review
+        uses: actions/upload-artifact@v7
+        with:
+          name: RDNA2-Source-Review
+          path: |
+            ${{ runner.temp }}/PATCHES.txt
+            ${{ runner.temp }}/SOURCE-DIFF.txt
 
       - name: Install Vulkan SDK
+        if: inputs.compile
         shell: pwsh
         run: |
           $installer = "$env:RUNNER_TEMP\VulkanSDK.exe"
@@ -163,24 +242,49 @@ jobs:
             "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe" `
             -o $installer
 
-          if ($LASTEXITCODE -ne 0) { throw "SDK download failed" }
+          if ($LASTEXITCODE -ne 0) {
+            throw "SDK download failed"
+          }
+
+          Get-FileHash $installer -Algorithm SHA256 |
+            Format-List |
+            Out-String |
+            Add-Content "$env:RUNNER_TEMP\PATCHES.txt"
 
           & $installer --accept-licenses --default-answer --confirm-command install
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "SDK installation failed"
+          }
 
           Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
           Add-Content $env:GITHUB_PATH "C:\VulkanSDK\${env:VULKAN_VERSION}\bin"
 
       - name: Install build tools
+        if: inputs.compile
         shell: pwsh
         run: |
           choco install ninja -y
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Ninja installation failed"
+          }
+
           choco install llvm --version=22.1.8 -y
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "LLVM installation failed"
+          }
+
           Add-Content $env:GITHUB_PATH "C:\Program Files\LLVM\bin"
 
       - name: Compile Windows Vulkan
+        if: inputs.compile
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+
+          if errorlevel 1 exit /b 1
 
           cmake -S . -B build -G "Ninja Multi-Config" ^
             -DCMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake ^
@@ -196,13 +300,35 @@ jobs:
 
           cmake --build build --config Release
 
-      - name: Prepare package
+      - name: Prepare package and SHA256
+        if: inputs.compile
         shell: pwsh
         run: |
-          Copy-Item "$env:RUNNER_TEMP\PATCHES.txt" "build\bin\Release\PATCHES.txt"
+          $ErrorActionPreference = "Stop"
 
-      - name: Upload finished build
+          Copy-Item "$env:RUNNER_TEMP\PATCHES.txt" `
+            "build\bin\Release\PATCHES.txt"
+
+          Copy-Item "$env:RUNNER_TEMP\SOURCE-DIFF.txt" `
+            "build\bin\Release\SOURCE-DIFF.txt"
+
+          Push-Location "build\bin\Release"
+
+          Get-ChildItem -File -Recurse |
+            ForEach-Object {
+              $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+              $relative = [IO.Path]::GetRelativePath(
+                (Get-Location).Path, $_.FullName
+              )
+              "$hash  $relative"
+            } | Set-Content SHA256SUMS.txt
+
+          Pop-Location
+
+      - name: Upload unverified test build
+        if: inputs.compile
         uses: actions/upload-artifact@v7
         with:
-          name: llama-b13800-RDNA2-Optimized-TG128
+          name: llama-b13800-RDNA2-TG128-SplitK-UNVERIFIED
           path: build/bin/Release/
+          retention-days: 1
