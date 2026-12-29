@@ -9,32 +9,85 @@ permissions:
 jobs:
   check:
     runs-on: windows-2025-vs2026
+    timeout-minutes: 10
 
     steps:
-      - name: Check Microsoft Defender
+      - name: Enable Defender protection
         shell: pwsh
         run: |
-          Get-MpComputerStatus | Format-List `
+          $ErrorActionPreference = "Stop"
+
+          if ($env:GITHUB_ACTIONS -ne "true" -or
+              $env:RUNNER_ENVIRONMENT -ne "github-hosted") {
+            throw "Only permitted on GitHub-hosted runners"
+          }
+
+          $prefs = Get-MpPreference
+
+          foreach ($path in $prefs.ExclusionPath) {
+            if ($path -eq "C:\" -or $path -eq "D:\") {
+              Remove-MpPreference -ExclusionPath $path
+            }
+          }
+
+          Set-MpPreference -DisableArchiveScanning $false
+          Set-MpPreference -DisableRealtimeMonitoring $false
+
+          Update-MpSignature
+
+      - name: Verify Microsoft Defender
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $status = Get-MpComputerStatus
+          $prefs = Get-MpPreference
+
+          $status | Format-List `
             AMServiceEnabled, AntivirusEnabled, `
             RealTimeProtectionEnabled, `
             AntivirusSignatureVersion, `
             AntivirusSignatureLastUpdated
 
-          Get-MpPreference | Format-List `
+          $prefs | Format-List `
             ExclusionPath, ExclusionExtension, `
-            ExclusionProcess, DisableArchiveScanning
+            ExclusionProcess, DisableArchiveScanning, `
+            MAPSReporting, CloudBlockLevel
 
-          $status = Get-MpComputerStatus
-
-          if (-not $status.AntivirusEnabled -or
-              -not $status.AMServiceEnabled) {
-            throw "Defender is not available"
+          if (-not $status.AMServiceEnabled -or
+              -not $status.AntivirusEnabled -or
+              -not $status.RealTimeProtectionEnabled -or
+              $prefs.DisableArchiveScanning -or
+              $prefs.ExclusionPath -or
+              $prefs.ExclusionExtension -or
+              $prefs.ExclusionProcess) {
+            throw "Security requirements not met"
           }
+
+      - name: Run test scan
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
 
           $test = "$env:RUNNER_TEMP\scan-test.txt"
           "RDNA2 security check" | Set-Content $test
 
-          Start-MpScan -ScanType CustomScan `
-            -ScanPath $test -ErrorAction Stop
+          $start = Get-Date
 
-          Write-Host "Scan command completed"
+          Start-MpScan -ScanType CustomScan -ScanPath $test
+
+          Start-Sleep -Seconds 10
+
+          $events = Get-WinEvent -FilterHashtable @{
+            LogName = "Microsoft-Windows-Windows Defender/Operational"
+            Id = 1001
+            StartTime = $start
+          } -ErrorAction SilentlyContinue
+
+          if (-not $events) {
+            throw "Scan completion could not be verified"
+          }
+
+          $events | Select-Object TimeCreated, Id, Message
+
+          Write-Host "Defender security check: PASSED"
