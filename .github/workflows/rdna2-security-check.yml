@@ -1,0 +1,40 @@
+name: RDNA2 Security Check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-2025-vs2026
+
+    steps:
+      - name: Check Microsoft Defender
+        shell: pwsh
+        run: |
+          Get-MpComputerStatus | Format-List `
+            AMServiceEnabled, AntivirusEnabled, `
+            RealTimeProtectionEnabled, `
+            AntivirusSignatureVersion, `
+            AntivirusSignatureLastUpdated
+
+          Get-MpPreference | Format-List `
+            ExclusionPath, ExclusionExtension, `
+            ExclusionProcess, DisableArchiveScanning
+
+          $status = Get-MpComputerStatus
+
+          if (-not $status.AntivirusEnabled -or
+              -not $status.AMServiceEnabled) {
+            throw "Defender is not available"
+          }
+
+          $test = "$env:RUNNER_TEMP\scan-test.txt"
+          "RDNA2 security check" | Set-Content $test
+
+          Start-MpScan -ScanType CustomScan `
+            -ScanPath $test -ErrorAction Stop
+
+          Write-Host "Scan command completed"
