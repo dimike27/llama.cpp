@@ -1,0 +1,173 @@
+name: Dory 2.0 Windows Vulkan GDN
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+
+    env:
+      VULKAN_VERSION: 1.4.357.0
+
+    steps:
+      - name: Checkout Dory source
+        uses: actions/checkout@v6
+        with:
+          repository: shan18/llama.cpp
+          ref: nemotron-academia
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select GDN patch base
+        shell: pwsh
+        run: |
+          git checkout --detach 957aeb2e
+          if ($LASTEXITCODE -ne 0) {
+            throw "Source checkout failed"
+          }
+
+          git rev-parse HEAD
+
+      - name: Apply rectangular GDN Vulkan patch
+        shell: pwsh
+        run: |
+          $patch = "$env:RUNNER_TEMP\dory2-vulkan.patch"
+
+          curl.exe -fL --retry 2 `
+            "https://gist.githubusercontent.com/orfeomorello/8e692f9d9d71f93a1c9a1b4d7a948306/raw/818b77961a8e1e902cc30bdf7ab3b40fbd76e0d3/dory2-vulkan.patch" `
+            -o $patch
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Patch download failed"
+          }
+
+          Get-FileHash $patch -Algorithm SHA256
+
+          git apply --check --index $patch
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Patch not compatible"
+          }
+
+          git apply --index $patch
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Patch application failed"
+          }
+
+          $expected = @(
+            "ggml/src/ggml-backend.cpp"
+            "ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h"
+            "ggml/src/ggml-vulkan/ggml-vulkan.cpp"
+            "ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp"
+          )
+
+          $changed = @(git diff --cached --name-only)
+
+          if (Compare-Object $expected $changed) {
+            throw "Unexpected modified files"
+          }
+
+          git diff --cached --check
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Patch validation failed"
+          }
+
+          git diff --cached --stat
+
+          "Rectangular Vulkan GDN: APPLIED" |
+            Set-Content "$env:RUNNER_TEMP\PATCHES.txt"
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\VulkanSDK.exe"
+
+          curl.exe -fL --retry 2 `
+            "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe" `
+            -o $installer
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Vulkan SDK download failed"
+          }
+
+          $p = Start-Process $installer `
+            -ArgumentList "--accept-licenses --default-answer --confirm-command install" `
+            -WindowStyle Hidden -Wait -PassThru
+
+          if ($p.ExitCode -ne 0) {
+            throw "Vulkan SDK installation failed"
+          }
+
+          $sdk = "C:\VulkanSDK\${env:VULKAN_VERSION}"
+
+          if (!(Test-Path "$sdk\Include\vulkan\vulkan.h")) {
+            throw "Vulkan headers missing"
+          }
+
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=$sdk"
+          Add-Content $env:GITHUB_PATH "$sdk\bin"
+
+      - name: Install build tools
+        shell: pwsh
+        run: |
+          choco install ninja -y
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Ninja installation failed"
+          }
+
+      - name: Compile Dory Vulkan GDN
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+
+          if errorlevel 1 exit /b 1
+
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DGGML_VULKAN=ON ^
+            -DGGML_CUDA=OFF ^
+            -DGGML_NATIVE=OFF ^
+            -DLLAMA_BUILD_SERVER=ON ^
+            -DLLAMA_BUILD_TOOLS=ON ^
+            -DLLAMA_BUILD_TESTS=ON ^
+            -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DLLAMA_BUILD_APP=OFF ^
+            -DLLAMA_BUILD_UI=OFF ^
+            -DLLAMA_USE_PREBUILT_UI=OFF ^
+            -DLLAMA_OPENSSL=OFF
+
+          if errorlevel 1 exit /b 1
+
+          cmake --build build --config Release --target llama-server llama-bench llama-cli test-backend-ops --parallel 4
+
+          if errorlevel 1 exit /b 1
+
+      - name: Record source and SHA256
+        shell: pwsh
+        run: |
+          $dir = "build\bin\Release"
+
+          git rev-parse HEAD |
+            Set-Content "$dir\SOURCE.txt"
+
+          Copy-Item "$env:RUNNER_TEMP\PATCHES.txt" "$dir\PATCHES.txt"
+          Copy-Item "$env:RUNNER_TEMP\dory2-vulkan.patch" "$dir\dory2-vulkan.patch"
+
+          Get-ChildItem $dir -File |
+            Get-FileHash -Algorithm SHA256 |
+            Format-Table -AutoSize |
+            Out-String -Width 300 |
+            Set-Content "$dir\SHA256.txt"
+
+      - name: Upload Dory Vulkan GDN
+        uses: actions/upload-artifact@v7
+        with:
+          name: llama-Dory2-Vulkan-GDN
+          path: build/bin/Release/
+          if-no-files-found: error
