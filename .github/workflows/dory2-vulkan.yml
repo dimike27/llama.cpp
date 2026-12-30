@@ -1,0 +1,107 @@
+name: Dory 2.0 Windows Vulkan
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+
+    env:
+      VULKAN_VERSION: 1.4.357.0
+
+    steps:
+      - name: Checkout NVIDIA Dory source
+        uses: actions/checkout@v6
+        with:
+          repository: shan18/llama.cpp
+          ref: c7a2009584dce855eb7dece379010e89f1ceb521
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\VulkanSDK.exe"
+
+          curl.exe -fL --retry 2 `
+            "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe" `
+            -o $installer
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Vulkan SDK download failed"
+          }
+
+          $p = Start-Process $installer `
+            -ArgumentList "--accept-licenses --default-answer --confirm-command install" `
+            -Wait -PassThru
+
+          if ($p.ExitCode -ne 0) {
+            throw "Vulkan SDK installation failed"
+          }
+
+          $sdk = "C:\VulkanSDK\${env:VULKAN_VERSION}"
+
+          if (!(Test-Path "$sdk\Include\vulkan\vulkan.h")) {
+            throw "Vulkan headers missing"
+          }
+
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=$sdk"
+          Add-Content $env:GITHUB_PATH "$sdk\bin"
+
+      - name: Install build tools
+        shell: pwsh
+        run: |
+          choco install ninja -y
+          if ($LASTEXITCODE -ne 0) {
+            throw "Ninja installation failed"
+          }
+
+      - name: Compile Dory Vulkan
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+
+          if errorlevel 1 exit /b 1
+
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DGGML_VULKAN=ON ^
+            -DGGML_CUDA=OFF ^
+            -DGGML_NATIVE=OFF ^
+            -DLLAMA_BUILD_SERVER=ON ^
+            -DLLAMA_BUILD_TOOLS=ON ^
+            -DLLAMA_BUILD_TESTS=OFF ^
+            -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DLLAMA_BUILD_APP=OFF ^
+            -DLLAMA_BUILD_UI=OFF ^
+            -DLLAMA_USE_PREBUILT_UI=OFF ^
+            -DLLAMA_OPENSSL=OFF
+
+          if errorlevel 1 exit /b 1
+
+          cmake --build build --config Release --target llama-server llama-bench llama-cli --parallel 4
+
+          if errorlevel 1 exit /b 1
+
+      - name: Record source and SHA256
+        shell: pwsh
+        run: |
+          $dir = "build\bin\Release"
+
+          git rev-parse HEAD | Set-Content "$dir\SOURCE.txt"
+
+          Get-ChildItem $dir -File |
+            Get-FileHash -Algorithm SHA256 |
+            Format-Table -AutoSize |
+            Out-String -Width 300 |
+            Set-Content "$dir\SHA256.txt"
+
+      - name: Upload Dory test build
+        uses: actions/upload-artifact@v7
+        with:
+          name: llama-Dory2-Windows-Vulkan
+          path: build/bin/Release/
+          if-no-files-found: error
