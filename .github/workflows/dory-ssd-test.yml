@@ -1,0 +1,159 @@
+name: Dory 2.0 SSD Windows Vulkan
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [dory-ssd-test]
+    paths: ['dory-ssd.patch', '.github/workflows/dory-ssd-test.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+
+    env:
+      VULKAN_VERSION: 1.4.357.0
+
+    steps:
+      - name: Checkout SSD patch
+        uses: actions/checkout@v6
+        with:
+          path: patches
+          sparse-checkout: dory-ssd.patch
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Save patch
+        shell: pwsh
+        run: Copy-Item patches/dory-ssd.patch "$env:RUNNER_TEMP\dory-ssd.patch"
+
+      - name: Checkout Dory source
+        uses: actions/checkout@v6
+        with:
+          repository: shan18/llama.cpp
+          ref: nemotron-academia
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select GDN patch base
+        shell: pwsh
+        run: |
+          git checkout --detach 957aeb2e512bf105175ef5992d61d4e1842c9755
+          if ($LASTEXITCODE -ne 0) {
+            throw "Source checkout failed"
+          }
+
+          git rev-parse HEAD
+
+      - name: Apply Dory SSD and rectangular Vulkan GDN
+        shell: pwsh
+        run: |
+          $patch = "$env:RUNNER_TEMP\dory-ssd.patch"
+          git apply --check --index $patch
+          if ($LASTEXITCODE) { throw "Patch incompatible" }
+          git apply --index $patch
+          if ($LASTEXITCODE) { throw "Patch application failed" }
+          git diff --cached --check
+          if ($LASTEXITCODE) { throw "Patch check failed" }
+          git diff --cached --stat
+          "Dory SSD and rectangular Vulkan GDN: APPLIED" | Set-Content "$env:RUNNER_TEMP\PATCHES.txt"
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\VulkanSDK.exe"
+
+          curl.exe -fL --retry 2 `
+            "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe" `
+            -o $installer
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Vulkan SDK download failed"
+          }
+
+          $p = Start-Process $installer `
+            -ArgumentList "--accept-licenses --default-answer --confirm-command install" `
+            -WindowStyle Hidden -Wait -PassThru
+
+          if ($p.ExitCode -ne 0) {
+            throw "Vulkan SDK installation failed"
+          }
+
+          $sdk = "C:\VulkanSDK\${env:VULKAN_VERSION}"
+
+          if (!(Test-Path "$sdk\Include\vulkan\vulkan.h")) {
+            throw "Vulkan headers missing"
+          }
+
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=$sdk"
+          Add-Content $env:GITHUB_PATH "$sdk\bin"
+
+      - name: Install build tools
+        shell: pwsh
+        run: |
+          choco install ninja -y
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Ninja installation failed"
+          }
+
+      - name: Compile Dory Vulkan GDN
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+
+          if errorlevel 1 exit /b 1
+
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DGGML_VULKAN=ON ^
+            -DGGML_CUDA=OFF ^
+            -DGGML_NATIVE=OFF ^
+            -DLLAMA_BUILD_SERVER=ON ^
+            -DLLAMA_BUILD_TOOLS=ON ^
+            -DLLAMA_BUILD_TESTS=ON ^
+            -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DLLAMA_BUILD_APP=OFF ^
+            -DLLAMA_BUILD_UI=OFF ^
+            -DLLAMA_USE_PREBUILT_UI=OFF ^
+            -DLLAMA_OPENSSL=OFF
+
+          if errorlevel 1 exit /b 1
+
+          cmake --build build --config Release --target llama-server llama-bench llama-cli test-backend-ops test-llama-archs --parallel 4
+
+          if errorlevel 1 exit /b 1
+
+      - name: Check single-loop equivalence and CLI
+        shell: pwsh
+        run: |
+          & build/bin/Release/test-llama-archs.exe -a dory2 -s 42
+          if ($LASTEXITCODE) { throw "Dory architecture test failed" }
+          $help = & build/bin/Release/llama-cli.exe --help
+          if ($LASTEXITCODE -or !($help | Select-String -SimpleMatch '--spec-dory-ssd')) { throw "Missing SSD option" }
+
+      - name: Record source and SHA256
+        shell: pwsh
+        run: |
+          $dir = "build\bin\Release"
+
+          git rev-parse HEAD |
+            Set-Content "$dir\SOURCE.txt"
+
+          Copy-Item "$env:RUNNER_TEMP\PATCHES.txt" "$dir\PATCHES.txt"
+          Copy-Item "$env:RUNNER_TEMP\dory-ssd.patch" "$dir\dory-ssd.patch"
+          Copy-Item scripts/bench-dory-ssd.ps1 "$dir\bench-dory-ssd.ps1"
+
+          Get-ChildItem $dir -File |
+            Get-FileHash -Algorithm SHA256 |
+            Format-Table -AutoSize |
+            Out-String -Width 300 |
+            Set-Content "$dir\SHA256.txt"
+
+      - name: Upload Dory SSD Windows Vulkan
+        uses: actions/upload-artifact@v7
+        with:
+          name: llama-Dory2-SSD-Windows-Vulkan
+          path: build/bin/Release/
+          if-no-files-found: error

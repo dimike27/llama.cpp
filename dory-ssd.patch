@@ -1,0 +1,451 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index aace5054f..7e2c61d42 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4295,6 +4295,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE"));
+ 
++    add_opt(common_arg(
++        {"--spec-dory-ssd"},
++        "Dory 2.0: draft with one loop using the target weights and an independent context",
++        [](common_params & params) {
++            params.speculative.draft.dory_ssd = true;
++            params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE };
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+     add_opt(common_arg(
+         {"--spec-draft-n-max"}, "N",
+         string_format("number of tokens to draft for speculative decoding (default: %d)", params.speculative.draft.n_max),
+diff --git a/common/common.h b/common/common.h
+index 9f20aae95..17da886ad 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -366,6 +366,7 @@ struct common_params_speculative_draft {
+     // set before the target model is loaded by a program that creates the draft context with common_speculative_init_from_params:
+     // that context has the target context as its ctx_other and can use its compute buffers, which --fit then counts once
+     bool ctx_paired = false;
++    bool dory_ssd = false;
+ 
+     int32_t n_gpu_layers = -1; // number of layers to store in VRAM for the draft model (-1 - use default)
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 99a50b14c..0ce680d6b 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -3333,6 +3333,10 @@ common_speculative_init_result::common_speculative_init_result(
+         }
+ 
+         pimpl->context.reset(ctx_dft);
++    } else if (params.speculative.draft.dory_ssd) {
++        cparams.ctx_type = LLAMA_CONTEXT_TYPE_DORY_DRAFT;
++        LOG_INF("%s: creating one-loop Dory draft context with shared target weights\n", __func__);
++        pimpl->context.reset(llama_init_from_model(model_tgt, cparams));
+     } else if (spec_mtp) {
+         model_path = params.model.path;
+ 
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index cc732e6fb..7128fde47 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1046,10 +1046,10 @@ ggml_backend_buffer_t ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t d
+ 
+ bool ggml_backend_dev_supports_op(ggml_backend_dev_t device, const struct ggml_tensor * op) {
+     GGML_ASSERT(device);
+-    // Limit rectangular GDN to CPU, CUDA and Metal. Meta devices delegate to their constituent devices.
++    // Limit rectangular GDN to CPU, CUDA, Metal and Vulkan. Meta devices delegate to their constituent devices.
+     if (op->op == GGML_OP_GATED_DELTA_NET && op->src[0]->ne[0] != op->src[2]->ne[0] && device->reg != nullptr) {
+         const char * name = ggml_backend_reg_name(device->reg);
+-        if (strcmp(name, "CPU") != 0 && strcmp(name, "CUDA") != 0 && strcmp(name, "MTL") != 0) {
++        if (strcmp(name, "CPU") != 0 && strcmp(name, "CUDA") != 0 && strcmp(name, "MTL") != 0 && strcmp(name, "Vulkan") != 0) {
+             return false;
+         }
+     }
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index a5126aca2..1c342ba76 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -877,8 +877,11 @@ struct vk_op_gated_delta_net_push_constants {
+     uint32_t spk1, spk2, spk3; // replay: pend_k, pend_v and pend_gb strides in floats
+     uint32_t spv1, spv2, spv3;
+     uint32_t spg1, spg2, spg3;
++    uint32_t S_V;
+ };
+ 
++static_assert(sizeof(vk_op_gated_delta_net_push_constants) <= 128);
++
+ struct vk_op_ssm_scan_push_constants {
+     uint32_t nb02, nb03, nb12, nb13;
+     uint32_t nb21, nb22, nb31;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 494a12532..423536fde 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -11857,11 +11857,11 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
+         return nullptr;
+     case GGML_OP_GATED_DELTA_NET:
+         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+-            const uint32_t S_v = dst->src[2]->ne[0];
+-            const uint32_t kda = (dst->src[3]->ne[0] == (int64_t)S_v) ? 1 : 0;
++            const uint32_t S_k = dst->src[0]->ne[0];
++            const uint32_t kda = (dst->src[3]->ne[0] == (int64_t)S_k) ? 1 : 0;
+             const uint32_t rep = dst->src[6] != nullptr ? 1 : 0;
+             uint32_t si;
+-            switch (S_v) {
++            switch (S_k) {
+                 case 16:  si = 0; break;
+                 case 32:  si = 1; break;
+                 case 64:  si = 2; break;
+@@ -13090,12 +13090,13 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+ 
+     GGML_ASSERT(dst->buffer != nullptr);
+ 
++    const uint32_t S_k      = (uint32_t)src_q->ne[0];
+     const uint32_t S_v      = (uint32_t)src_v->ne[0];
+     const uint32_t H        = (uint32_t)src_v->ne[1];
+     const uint32_t n_tokens = (uint32_t)src_v->ne[2];
+     const uint32_t n_seqs   = (uint32_t)src_v->ne[3];
+ 
+-    // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
++    // K (snapshot slot count) is an op param; state holds s0 only [S_k, S_v, H, n_seqs].
+     const uint32_t K = (uint32_t)ggml_get_op_params_i32(dst, 0);
+ 
+     const uint32_t s_off = S_v * H * n_tokens * n_seqs;
+@@ -13185,7 +13186,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+     const uint32_t neq1 = (uint32_t)src_q->ne[1];
+     const uint32_t rq3  = (uint32_t)(src_v->ne[3] / src_q->ne[3]);
+ 
+-    const float scale = 1.0f / sqrtf((float)S_v);
++    const float scale = 1.0f / sqrtf((float)S_k);
+     const vk_op_gated_delta_net_push_constants pc = {
+         H, n_tokens, n_seqs, s_off,
+         sq1, sq2, sq3,
+@@ -13206,6 +13207,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+         src_pgb ? (uint32_t)(src_pgb->nb[1] / sizeof(float)) : 0u,
+         src_pgb ? (uint32_t)(src_pgb->nb[2] / sizeof(float)) : 0u,
+         src_pgb ? (uint32_t)(src_pgb->nb[3] / sizeof(float)) : 0u,
++        S_v,
+     };
+ 
+     const std::array<uint32_t, 3> groups = use_cm ?
+@@ -19307,8 +19309,12 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+             }
+         case GGML_OP_GATED_DELTA_NET:
+             {
++                const uint32_t S_k = op->src[0]->ne[0];
+                 const uint32_t S_v = op->src[2]->ne[0];
+-                if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
++                if (S_k != 16 && S_k != 32 && S_k != 64 && S_k != 128) {
++                    return false;
++                }
++                if (S_v == 0 || (S_v % 16) != 0) {
+                     return false;
+                 }
+                 for (int i = 0; i < 6; i++) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+index 75c32a067..c7ff2aa83 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+@@ -9,9 +9,9 @@
+ #extension GL_KHR_shader_subgroup_arithmetic : enable
+ #endif
+ 
+-// Caller guarantees valid spec constants: S_V % COLS_PER_WG == 0 and S_V % LANES_PER_COLUMN == 0,
++// Caller guarantees valid spec constants: S_V % COLS_PER_WG == 0 and S_K % LANES_PER_COLUMN == 0,
+ // so no bounds checking is needed.
+-layout(constant_id = 0) const uint S_V = 128;
++layout(constant_id = 0) const uint S_K = 128;
+ layout(constant_id = 1) const uint KDA = 0;
+ layout(constant_id = 2) const uint SUBGROUP_SIZE = 32;
+ layout(constant_id = 3) const uint LANES_PER_COLUMN = 32;
+@@ -19,7 +19,7 @@ layout(constant_id = 4) const bool PACKED_ROWS = false;
+ layout(constant_id = 5) const uint REPLAY = 0;
+ 
+ const uint COLS_PER_WG = SUBGROUP_SIZE / LANES_PER_COLUMN;
+-const uint ROWS_PER_LANE = S_V / LANES_PER_COLUMN;
++const uint ROWS_PER_LANE = S_K / LANES_PER_COLUMN;
+ 
+ uint row_index(uint r, uint lane) {
+     // Keep four adjacent rows together in each lane.
+@@ -47,6 +47,7 @@ layout(push_constant) uniform Parameters {
+     uint spk1, spk2, spk3;
+     uint spv1, spv2, spv3;
+     uint spg1, spg2, spg3;
++    uint S_V;
+ };
+ 
+ layout(binding = 0) readonly  buffer QBuf     { FLOAT_TYPE data_q[];     };
+@@ -122,8 +123,8 @@ void main() {
+     const uint iq1 = head_id % neq1;
+     const uint iq3 = seq_id / rq3;
+ 
+-    const uint state_size = S_V * S_V;
+-    // input state holds s0 only [S_v, S_v, H, n_seqs]: per-seq stride is H*D.
++    const uint state_size = S_K * S_V;
++    // input state holds s0 only [S_k, S_v, H, n_seqs]: per-seq stride is H*D.
+     const uint state_in_base       = (seq_id * H + head_id) * state_size;
+     // output state layout per slot: same per-(seq,head) offset as the single-slot case.
+     const uint state_out_base      = (seq_id * H + head_id) * state_size;
+@@ -131,7 +132,7 @@ void main() {
+ 
+     FLOAT_TYPE s_shard[ROWS_PER_LANE];
+     [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-        s_shard[r] = FLOAT_TYPE(data_state[state_in_base + col * S_V + row_index(r, lane)]);
++        s_shard[r] = FLOAT_TYPE(data_state[state_in_base + col * S_K + row_index(r, lane)]);
+     }
+ 
+     if (REPLAY != 0) {
+@@ -178,7 +179,7 @@ void main() {
+ 
+         if (keep != 0) {
+             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-                data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
++                data_dst[s_off + state_out_base + col * S_K + row_index(r, lane)] = s_shard[r];
+             }
+         }
+     }
+@@ -210,7 +211,7 @@ void main() {
+                 g_exp[r] = g_val;
+             }
+         } else {
+-            const uint g_base = gb_off * S_V;
++            const uint g_base = gb_off * S_K;
+             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                 const uint i = row_index(r, lane);
+                 g_exp[r] = exp(FLOAT_TYPE(data_g[g_base + i]));
+@@ -245,7 +246,7 @@ void main() {
+             if (target_slot >= 0 && target_slot < int(K)) {
+                 const uint slot_base = s_off + uint(target_slot) * state_size_per_snap + state_out_base;
+                 [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-                    data_dst[slot_base + col * S_V + row_index(r, lane)] = s_shard[r];
++                    data_dst[slot_base + col * S_K + row_index(r, lane)] = s_shard[r];
+                 }
+             }
+         }
+@@ -254,7 +255,7 @@ void main() {
+     // replay with keep: the state output is the state after the replay
+     if (K == 1u && !(REPLAY != 0 && keep != 0)) {
+         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-            data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
++            data_dst[s_off + state_out_base + col * S_K + row_index(r, lane)] = s_shard[r];
+         }
+     }
+ }
+diff --git a/include/llama.h b/include/llama.h
+index 2fed5826a..9a9d930fb 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -227,6 +227,7 @@ extern "C" {
+     enum llama_context_type {
+         LLAMA_CONTEXT_TYPE_DEFAULT = 0,
+         LLAMA_CONTEXT_TYPE_MTP     = 1,
++        LLAMA_CONTEXT_TYPE_DORY_DRAFT = 2, // Dory 2.0, single-loop draft with independent state
+     };
+ 
+     // the head on the block of a DFlash draft model
+diff --git a/scripts/bench-dory-ssd.ps1 b/scripts/bench-dory-ssd.ps1
+new file mode 100644
+index 000000000..5202f3d16
+--- /dev/null
++++ b/scripts/bench-dory-ssd.ps1
+@@ -0,0 +1,45 @@
++param(
++    [Parameter(Mandatory)] [string] $Cli,
++    [string] $Model = 'C:\llama\Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf',
++    [int[]] $Loops = @(4, 3, 2),
++    [int] $Repeats = 2,
++    [int] $Tokens = 256
++)
++
++$ErrorActionPreference = 'Stop'
++$Cli = (Resolve-Path -LiteralPath $Cli).Path
++$Model = (Resolve-Path -LiteralPath $Model).Path
++$help = & $Cli --help 2>&1
++if ($LASTEXITCODE -or !($help | Select-String -SimpleMatch '--spec-dory-ssd')) {
++    throw 'This build does not provide --spec-dory-ssd.'
++}
++$prompt = 'Erkläre ausführlich, wie ein Fahrrad funktioniert. Gehe auf Antrieb, Bremsen, Schaltung und Lenkung ein.'
++foreach ($count in $Loops) {
++    foreach ($round in 1..$Repeats) {
++        foreach ($ssd in @($false, $true)) {
++            $options = @('-m', $Model, '-ngl', '999', '-c', '2048', '-t', '6', '-st',
++                '-n', $Tokens, '--temp', '0', '--seed', '42', '--reasoning', 'off',
++                '--override-kv', "dory2.num_loops=int:$count", '-p', $prompt, '-v')
++            if ($ssd) {
++                $options += @('--spec-dory-ssd', '--spec-draft-n-max', '3')
++            } else {
++                $options += @('--spec-type', 'none')
++            }
++            $lines = & $Cli @options 2>&1 | ForEach-Object { "$_" }
++            if ($LASTEXITCODE) { throw ($lines[-12..-1] -join "`n") }
++            $rate = $lines | Select-String 'Generation:\s*([0-9.]+) t/s' | Select-Object -Last 1
++            if (!$rate) { throw 'No generation timing reported.' }
++            $stats = $lines | Select-String 'draft acceptance|drafted tokens|draft-simple.*accepted|drafted.*accepted|statistics .*draft-simple'
++            if ($ssd -and !($lines | Select-String -SimpleMatch 'creating one-loop Dory draft context')) {
++                throw 'No shared draft context was created.'
++            }
++            [pscustomobject]@{
++                Loops = $count
++                SSD = $ssd
++                Round = $round
++                TokensPerSecond = [double]$rate.Matches[0].Groups[1].Value
++                DraftStats = ($stats -join ' ')
++            }
++        }
++    }
++}
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 1834aac00..ab5b0bf0e 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -115,6 +115,7 @@ static void llama_verify_hadamard_graph(
+ static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
+     switch (ctx_type) {
+         case LLAMA_CONTEXT_TYPE_DEFAULT: return LLM_GRAPH_TYPE_DEFAULT;
++        case LLAMA_CONTEXT_TYPE_DORY_DRAFT: return LLM_GRAPH_TYPE_DEFAULT;
+         case LLAMA_CONTEXT_TYPE_MTP    : return LLM_GRAPH_TYPE_DECODER_MTP;
+     }
+     throw std::runtime_error("Unsupported ctx type");
+@@ -4968,6 +4969,11 @@ llama_context * llama_init_from_model(
+                        model->hparams.pooling_type, params.pooling_type);
+     }
+ 
++    if (params.ctx_type == LLAMA_CONTEXT_TYPE_DORY_DRAFT && model->arch != LLM_ARCH_DORY2) {
++        LLAMA_LOG_ERROR("%s: Dory draft requires a Dory 2.0 model\n", __func__);
++        return nullptr;
++    }
++
+     // router_layer >= 0 means n_layer_nextn is repurposed for a router layer, not real MTP
+     if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+         (model->hparams.n_layer_nextn == 0 || model->hparams.router_layer >= 0)) {
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 5d6851c25..8b3f1ebde 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3523,14 +3523,25 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                         filter_attn = [&](uint32_t) { return true; };
+                         filter_recr = [&](uint32_t) { return true; };
+                     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE || arch == LLM_ARCH_DORY2) {
+-                        filter_attn = [&](uint32_t il) {
++                        const auto use_layer = [this, &cparams](uint32_t il) {
++                            if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DORY_DRAFT) {
++                                return true;
++                            }
++                            const auto & dory = static_cast<const llama_model_dory2 &>(*this);
++                            return il < dory.n_input + dory.n_recurrent ||
++                                   il >= dory.n_input + dory.n_recurrent * dory.n_loops;
++                        };
++                        filter_attn = [&, use_layer](uint32_t il) {
++                            if (!use_layer(il)) {
++                                return false;
++                            }
+                             if (arch == LLM_ARCH_DORY2 && static_cast<const llama_model_dory2 &>(*this).cache_layer[il] != il) {
+                                 return false;
+                             }
+                             return !hparams.is_recr(il) && hparams.n_ff(il) == 0;
+                         };
+-                        filter_recr = [&](uint32_t il) {
+-                            return hparams.is_recr(il) && hparams.n_ff(il) == 0;
++                        filter_recr = [&, use_layer](uint32_t il) {
++                            return use_layer(il) && hparams.is_recr(il) && hparams.n_ff(il) == 0;
+                         };
+                     } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
+                                arch == LLM_ARCH_ZONOS3) {
+diff --git a/src/models/dory2.cpp b/src/models/dory2.cpp
+index 5c2dac546..dd7776a69 100644
+--- a/src/models/dory2.cpp
++++ b/src/models/dory2.cpp
+@@ -181,10 +181,11 @@ llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph
+     auto * cur = build_inp_embd(model.tok_embd);
+     auto * out_ids = build_inp_out_ids();
+     auto * inp = build_inp_mem_hybrid();
+-    const float budget = float(std::min(model.n_loops, model.max_loops))/model.max_loops;
++    const uint32_t loops = cparams.ctx_type == LLAMA_CONTEXT_TYPE_DORY_DRAFT ? 1 : model.n_loops;
++    const float budget = float(std::min(loops, model.max_loops))/model.max_loops;
+     std::vector<ggml_tensor *> conditions;
+-    for (uint32_t k = 0; k < model.n_loops; ++k) {
+-        conditions.push_back(build_condition(float(k + 1)/model.n_loops, budget));
++    for (uint32_t k = 0; k < loops; ++k) {
++        conditions.push_back(build_condition(float(k + 1)/loops, budget));
+     }
+     auto * alpha = ggml_softplus(ctx0, model.state_alpha);
+     int il = 0;
+@@ -193,7 +194,7 @@ llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph
+     }
+     auto * input_h = cur;
+     auto * state = cur;
+-    for (uint32_t k = 0; k < model.n_loops; ++k) {
++    for (uint32_t k = 0; k < loops; ++k) {
+         auto * c = conditions[k];
+         auto * loop_input = ggml_add(ctx0, state, input_h);
+         cur = loop_input;
+@@ -214,6 +215,8 @@ llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph
+         state = ggml_add(ctx0, state, ggml_mul(ctx0, ggml_sub(ctx0, new_state, state), gate));
+     }
+     cur = state;
++    // Output layers keep their target indices in the shared model and in this context's cache.
++    il = model.n_input + model.n_recurrent * model.n_loops;
+     for (uint32_t i = 0; i < model.n_output; ++i) {
+         cur = build_layer(inp, cur, conditions.back(), il++);
+     }
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index 0ee17f5f5..01982e4b8 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -1544,6 +1544,29 @@ static bool check_dory2_cache(const size_t seed, const float stdev, const std::v
+         const LLM_KV kv(LLM_ARCH_DORY2);
+         gguf_set_val_u32(metadata.get(), kv(LLM_KV_NUM_LOOPS).c_str(), cfg.loops);
+         gguf_set_val_str(metadata.get(), kv(LLM_KV_RECURRENT_KV_CACHE_MODE).c_str(), cfg.cache_mode);
++        if (cfg.loops > 1) {
++            // A one-loop draft on shared weights must match an independent one-loop model.
++            const auto draft_logits = [&](uint32_t loops, llama_context_type type) {
++                gguf_set_val_u32(metadata.get(), kv(LLM_KV_NUM_LOOPS).c_str(), loops);
++                auto model = get_model(metadata.get(), nullptr, seed, stdev, devs);
++                auto params = llama_context_default_params();
++                params.n_ctx = 128;
++                params.n_ubatch = 4;
++                params.n_threads = params.n_threads_batch = 4;
++                params.ctx_type = type;
++                llama_context_ptr ctx(llama_init_from_model(model.get(), params));
++                if (!ctx) {
++                    throw std::runtime_error("failed to create Dory draft test context");
++                }
++                return get_logits(model.get(), ctx.get(), tokens);
++            };
++            const auto reference = draft_logits(1, LLAMA_CONTEXT_TYPE_DEFAULT);
++            const auto draft = draft_logits(cfg.loops, LLAMA_CONTEXT_TYPE_DORY_DRAFT);
++            if (!(nmse(reference, draft) <= 1e-4)) {
++                LOG_ERR("Dory draft differs from standalone one-loop model, target loops=%u\n", cfg.loops);
++                return false;
++            }
++        }
+         const auto run = [&](bool cpu, uint32_t n_ubatch) {
+             auto model = get_model(metadata.get(), nullptr, seed, stdev, cpu ? std::vector<ggml_backend_dev_t>{} : devs,
+                     LLAMA_SPLIT_MODE_LAYER, nullptr, false, cfg.n_gpu_layers);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 224986edb..3261a3af3 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1274,7 +1274,12 @@ private:
+         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
+                                         params_base.speculative.types.end(),
+                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
+-        const bool has_spec = has_draft || spec_mtp;
++        const bool dory_ssd = params.speculative.draft.dory_ssd;
++        if (dory_ssd && (has_draft || params.speculative.types != std::vector<common_speculative_type>{COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE})) {
++            SRV_ERR("%s", "--spec-dory-ssd requires a single target model and draft-simple only\n");
++            return false;
++        }
++        const bool has_spec = has_draft || spec_mtp || dory_ssd;
+ 
+         if (callback_state) {
+             std::vector<std::string> stages = {"text_model"};
+@@ -1419,7 +1424,7 @@ private:
+                 }
+ 
+                 if (ctx_dft == nullptr) {
+-                    SRV_ERR("%s", "failed to create MTP context\n");
++                    SRV_ERR("%s", "failed to create draft context\n");
+                     return false;
+                 }
+ 
