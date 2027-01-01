@@ -4,7 +4,6 @@ on:
   workflow_dispatch:
   push:
     branches: [dory-ssd-test]
-    paths: ['dory-ssd.patch', '.github/workflows/dory-ssd-test.yml']
 
 permissions:
   contents: read
@@ -45,12 +44,15 @@ jobs:
             throw "Source checkout failed"
           }
 
-          git rev-parse HEAD
+          if ((git rev-parse HEAD) -ne '957aeb2e512bf105175ef5992d61d4e1842c9755') {
+            throw "Unexpected source revision"
+          }
 
       - name: Apply Dory SSD and rectangular Vulkan GDN
         shell: pwsh
         run: |
           $patch = "$env:RUNNER_TEMP\dory-ssd.patch"
+          Get-FileHash $patch -Algorithm SHA256
           git apply --check --index $patch
           if ($LASTEXITCODE) { throw "Patch incompatible" }
           git apply --index $patch
