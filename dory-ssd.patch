@@ -18,22 +18,40 @@ index aace5054f..7e2c61d42 100644
          {"--spec-draft-n-max"}, "N",
          string_format("number of tokens to draft for speculative decoding (default: %d)", params.speculative.draft.n_max),
 diff --git a/common/common.h b/common/common.h
-index 9f20aae95..17da886ad 100644
+index 9f20aae95..313d135b1 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -366,6 +366,7 @@ struct common_params_speculative_draft {
+@@ -366,6 +366,8 @@ struct common_params_speculative_draft {
      // set before the target model is loaded by a program that creates the draft context with common_speculative_init_from_params:
      // that context has the target context as its ctx_other and can use its compute buffers, which --fit then counts once
      bool ctx_paired = false;
 +    bool dory_ssd = false;
++    bool dory_reuse_draft = false; // server guarantees rollback of both contexts on a partial match
  
      int32_t n_gpu_layers = -1; // number of layers to store in VRAM for the draft model (-1 - use default)
  
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 99a50b14c..0ce680d6b 100644
+index 99a50b14c..2ab6a0451 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -3333,6 +3333,10 @@ common_speculative_init_result::common_speculative_init_result(
+@@ -310,8 +310,16 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+         // copy the entries to a batch owned by the draft context, only the last token is output
+         batch.clear();
+         const int32_t n_tokens = batch_in.size();
++        // draft-simple consumes the anchor and all but the final proposal. On rejection
++        // the server restores the checkpoint, so replay starts at the original position.
++        const llama_pos draft_pos = params.dory_reuse_draft && n_tokens > 0
++            ? llama_memory_seq_pos_max(llama_get_memory(ctx_dft), batch_in.tokens.front().seq_id)
++            : -1;
+         for (int32_t k = 0; k < n_tokens; ++k) {
+             const auto & t = batch_in.tokens[k];
++            if (params.dory_reuse_draft && t.pos[0] <= draft_pos) {
++                continue;
++            }
+             const bool output = k == n_tokens - 1;
+             if (t.id != LLAMA_TOKEN_NULL) {
+                 const int32_t idx = batch.add(t.id, t.pos[0], t.seq_id, output);
+@@ -3333,6 +3341,10 @@ common_speculative_init_result::common_speculative_init_result(
          }
  
          pimpl->context.reset(ctx_dft);
@@ -427,7 +445,7 @@ index 0ee17f5f5..c5070cbfd 100644
              auto model = get_model(metadata.get(), nullptr, seed, stdev, cpu ? std::vector<ggml_backend_dev_t>{} : devs,
                      LLAMA_SPLIT_MODE_LAYER, nullptr, false, cfg.n_gpu_layers);
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 224986edb..3261a3af3 100644
+index 224986edb..15e624a13 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1274,7 +1274,12 @@ private:
@@ -453,3 +471,55 @@ index 224986edb..3261a3af3 100644
                      return false;
                  }
  
+@@ -1555,6 +1560,19 @@ private:
+             slots.emplace_back();
+         }
+ 
++        if (ctx_dft) {
++            ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
++        }
++
++        // Only retain a live draft if a rejected suffix restores both contexts together.
++        params_base.speculative.draft.dory_reuse_draft =
++            params_base.speculative.draft.dory_ssd && params_base.n_parallel == 1 &&
++            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
++            ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
++        if (params_base.speculative.draft.dory_reuse_draft) {
++            SRV_INF("%s", "Dory SSD: reusing the evaluated draft prefix\n");
++        }
++
+         // try speculative decoding
+         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+             try {
+@@ -1567,10 +1585,6 @@ private:
+             }
+         }
+ 
+-        if (ctx_dft) {
+-            ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+-        }
+-
+         if (spec) {
+             SRV_TRC("%s", "speculative decoding context initialized\n");
+         } else {
+@@ -3997,7 +4011,8 @@ private:
+             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
+             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+ 
+-            if (ctx_dft) {
++            const bool keep_draft = params_base.speculative.draft.dory_reuse_draft && !draft.empty();
++            if (ctx_dft && !keep_draft) {
+                 if (use_ckpt_dft) {
+                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                 }
+@@ -4808,9 +4823,7 @@ private:
+             metrics_post_decode(off, batch.view.size(), has_output);
+         }
+ 
+-        // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
+-        //       for now, always re-evaluate for simplicity
+-        //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
++        // Dory's draft context may already hold a prefix of this batch.
+         if (spec) {
+             bool ok = true;
+             queue_tasks.yield_to_queue([&]() {
