@@ -389,11 +389,15 @@ index 5c2dac546..dd7776a69 100644
          cur = build_layer(inp, cur, conditions.back(), il++);
      }
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index 0ee17f5f5..01982e4b8 100644
+index 0ee17f5f5..c5070cbfd 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
-@@ -1544,6 +1544,29 @@ static bool check_dory2_cache(const size_t seed, const float stdev, const std::v
-         const LLM_KV kv(LLM_ARCH_DORY2);
+@@ -1541,9 +1541,32 @@ static bool check_dory2_cache(const size_t seed, const float stdev, const std::v
+     };
+     for (const auto & cfg : configs) {
+         auto metadata = get_gguf_ctx(LLM_ARCH_DORY2, false);
+-        const LLM_KV kv(LLM_ARCH_DORY2);
++        const auto kv = [](llm_kv key) { return llama_arch_kv_name(LLM_ARCH_DORY2, key); };
          gguf_set_val_u32(metadata.get(), kv(LLM_KV_NUM_LOOPS).c_str(), cfg.loops);
          gguf_set_val_str(metadata.get(), kv(LLM_KV_RECURRENT_KV_CACHE_MODE).c_str(), cfg.cache_mode);
 +        if (cfg.loops > 1) {
