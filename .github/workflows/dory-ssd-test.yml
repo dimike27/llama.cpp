@@ -14,6 +14,9 @@ jobs:
 
     env:
       VULKAN_VERSION: 1.4.357.0
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
 
     steps:
       - name: Checkout SSD patch
@@ -26,7 +29,9 @@ jobs:
 
       - name: Save patch
         shell: pwsh
-        run: Copy-Item patches/dory-ssd.patch "$env:RUNNER_TEMP\dory-ssd.patch"
+        run: |
+          $text = [IO.File]::ReadAllText((Resolve-Path patches/dory-ssd.patch).Path)
+          [IO.File]::WriteAllText("$env:RUNNER_TEMP\dory-ssd.patch", $text.Replace("`r`n", "`n"))
 
       - name: Checkout Dory source
         uses: actions/checkout@v6
