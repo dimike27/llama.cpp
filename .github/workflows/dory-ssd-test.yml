@@ -139,6 +139,9 @@ jobs:
           if ($LASTEXITCODE) { throw "Dory architecture test failed" }
           $help = & build/bin/Release/llama-cli.exe --help
           if ($LASTEXITCODE -or !($help | Select-String -SimpleMatch '--spec-dory-ssd')) { throw "Missing SSD option" }
+          foreach ($flag in @('--dory-precompute','--dory-fused-proj','--dory-gdp-fast')) {
+            if (!($help | Select-String -SimpleMatch $flag)) { throw "Missing $flag" }
+          }
 
       - name: Record source and SHA256
         shell: pwsh
