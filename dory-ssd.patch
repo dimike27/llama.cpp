@@ -1,11 +1,57 @@
 diff --git a/common/arg.cpp b/common/arg.cpp
-index aace5054f..d5f7b0f2a 100644
+index aace5054f..1cdf72a73 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -4295,6 +4295,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -18,6 +18,7 @@
+ #include <climits>
+ #include <cmath>
+ #include <cstdarg>
++#include <cstring>
+ #include <filesystem>
+ #include <fstream>
+ #include <list>
+@@ -41,6 +42,27 @@ static std::initializer_list<enum llama_example> mmproj_examples = {
+     LLAMA_EXAMPLE_TTS,
+ };
+ 
++static bool dory_ffn_stats(ggml_tensor * t, bool ask, void *) {
++    if (ask) {
++        return t->op == GGML_OP_SQR && t->type == GGML_TYPE_F32 && t->ne[1] == 1 &&
++            t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t) &&
++            strncmp(t->name, "dory_ffn_act-", sizeof("dory_ffn_act-") - 1) == 0;
++    }
++    std::vector<float> values(ggml_nelements(t));
++    ggml_backend_tensor_get(t, values.data(), 0, ggml_nbytes(t));
++    const auto count_zero = [&](size_t width) {
++        size_t count = 0;
++        for (size_t i = 0; i + width <= values.size(); i += width) {
++            count += std::all_of(values.begin() + i, values.begin() + i + width, [](float x) { return x == 0.0f; });
++        }
++        return count;
++    };
++    LOG_INF("Dory FFN %s size=%zu zero=%zu z4=%zu z8=%zu z16=%zu z32=%zu z64=%zu z128=%zu z256=%zu\n",
++        t->name, values.size(), count_zero(1), count_zero(4), count_zero(8), count_zero(16),
++        count_zero(32), count_zero(64), count_zero(128), count_zero(256));
++    return true;
++}
++
+ static std::string read_file(const std::string & fname) {
+     std::ifstream file(fname);
+     if (!file) {
+@@ -4295,6 +4317,39 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE"));
  
++    add_opt(common_arg(
++        {"--dory-ffn-mmvq"},
++        "Dory 2.0: use Vulkan MMVQ for single-token Q6_K feed-forward down projections",
++        [](common_params & p) { p.dory_ffn_mmvq = true; }
++    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
++    add_opt(common_arg(
++        {"--dory-ffn-stats"},
++        "Dory 2.0: log zero activation counts by block size (diagnostics only, slows inference)",
++        [](common_params & p) { p.cb_eval = dory_ffn_stats; }
++    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 +    add_opt(common_arg(
 +        {"--dory-precompute"},
 +        "Dory 2.0: precompute static loop modulation vectors",
@@ -33,21 +79,22 @@ index aace5054f..d5f7b0f2a 100644
          {"--spec-draft-n-max"}, "N",
          string_format("number of tokens to draft for speculative decoding (default: %d)", params.speculative.draft.n_max),
 diff --git a/common/common.cpp b/common/common.cpp
-index a21887419..372b02468 100644
+index a21887419..f3cb389bd 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -2168,6 +2168,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2168,6 +2168,10 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.check_tensors   = params.check_tensors;
      mparams.use_extra_bufts = !params.no_extra_bufts;
      mparams.no_host         = params.no_host;
 +    mparams.dory_precompute = params.dory_precompute;
++    mparams.dory_ffn_mmvq   = params.dory_ffn_mmvq;
 +    mparams.dory_fused_proj = params.dory_fused_proj;
 +    mparams.dory_gdp_fast   = params.dory_gdp_fast;
  
      if (params.kv_overrides.empty()) {
          mparams.kv_overrides = NULL;
 diff --git a/common/common.h b/common/common.h
-index 9f20aae95..2acc42f39 100644
+index 9f20aae95..47e155f93 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -366,6 +366,8 @@ struct common_params_speculative_draft {
@@ -59,11 +106,12 @@ index 9f20aae95..2acc42f39 100644
  
      int32_t n_gpu_layers = -1; // number of layers to store in VRAM for the draft model (-1 - use default)
  
-@@ -619,6 +621,9 @@ struct common_params {
+@@ -619,6 +621,10 @@ struct common_params {
      bool no_op_offload     = false; // globally disable offload host tensor operations to device
      bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
      bool no_host           = false; // bypass host buffer allowing extra buffers to be used
 +    bool dory_precompute   = false;
++    bool dory_ffn_mmvq     = false;
 +    bool dory_fused_proj   = false;
 +    bool dory_gdp_fast     = false;
      bool load_mtp          = false; // load MTP/NextN layers
@@ -135,10 +183,25 @@ index a5126aca2..1c342ba76 100644
      uint32_t nb02, nb03, nb12, nb13;
      uint32_t nb21, nb22, nb31;
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 494a12532..ff89b5a36 100644
+index 494a12532..bb709c76a 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -11857,11 +11857,11 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
+@@ -8475,10 +8475,13 @@ vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_t
+         return indexed ? ggml_vk_get_dequantize_mul_mat_vec_id(ctx, a->type, b_type, m, a->ne[0]) :
+                          ggml_vk_get_dequantize_mul_mat_vec(ctx, a->type, b_type, b->ne[1], m, a->ne[0]);
+     };
++    const bool dory_ffn = !indexed && !swap_inputs && ctx->device->mmvq_mode != -1 &&
++        a->type == GGML_TYPE_Q6_K && b->ne[1] == 1 && ggml_prec_get_src(dst, 1) == GGML_PREC_Q8 &&
++        strncmp(dst->name, "dory_ffn_q8-", sizeof("dory_ffn_q8-") - 1) == 0;
+     vk_pipeline pipeline;
+     if (ctx->device->integer_dot_signed && b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) &&
+         ggml_vk_dim01_contiguous(b) && (b->ne[1] * b->ne[0]) % 4 == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) &&
+-        ggml_vk_should_use_mmvq(ctx->device, a->ne[1], b->ne[indexed ? 2 : 1], b->ne[0], a->type)) {
++        (dory_ffn || ggml_vk_should_use_mmvq(ctx->device, a->ne[1], b->ne[indexed ? 2 : 1], b->ne[0], a->type))) {
+         pipeline = get_pipeline(GGML_TYPE_Q8_1);
+     }
+     quantize_y = pipeline != nullptr;
+@@ -11857,11 +11860,11 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
          return nullptr;
      case GGML_OP_GATED_DELTA_NET:
          if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
@@ -153,7 +216,7 @@ index 494a12532..ff89b5a36 100644
                  case 16:  si = 0; break;
                  case 32:  si = 1; break;
                  case 64:  si = 2; break;
-@@ -13090,12 +13090,13 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+@@ -13090,12 +13093,13 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
  
      GGML_ASSERT(dst->buffer != nullptr);
  
@@ -168,7 +231,7 @@ index 494a12532..ff89b5a36 100644
      const uint32_t K = (uint32_t)ggml_get_op_params_i32(dst, 0);
  
      const uint32_t s_off = S_v * H * n_tokens * n_seqs;
-@@ -13185,7 +13186,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+@@ -13185,7 +13189,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
      const uint32_t neq1 = (uint32_t)src_q->ne[1];
      const uint32_t rq3  = (uint32_t)(src_v->ne[3] / src_q->ne[3]);
  
@@ -177,7 +240,7 @@ index 494a12532..ff89b5a36 100644
      const vk_op_gated_delta_net_push_constants pc = {
          H, n_tokens, n_seqs, s_off,
          sq1, sq2, sq3,
-@@ -13195,7 +13196,8 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+@@ -13195,7 +13199,8 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
          neq1, rq3,
          scale,
          K,
@@ -187,7 +250,7 @@ index 494a12532..ff89b5a36 100644
          src_pk  ? (uint32_t)ggml_get_op_params_i32(dst, 2) : 0u,
          src_pk  ? (uint32_t)(src_pk->nb[1]  / sizeof(float)) : 0u,
          src_pk  ? (uint32_t)(src_pk->nb[2]  / sizeof(float)) : 0u,
-@@ -13206,6 +13208,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+@@ -13206,6 +13211,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
          src_pgb ? (uint32_t)(src_pgb->nb[1] / sizeof(float)) : 0u,
          src_pgb ? (uint32_t)(src_pgb->nb[2] / sizeof(float)) : 0u,
          src_pgb ? (uint32_t)(src_pgb->nb[3] / sizeof(float)) : 0u,
@@ -195,7 +258,7 @@ index 494a12532..ff89b5a36 100644
      };
  
      const std::array<uint32_t, 3> groups = use_cm ?
-@@ -19307,8 +19310,12 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+@@ -19307,8 +19313,12 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
              }
          case GGML_OP_GATED_DELTA_NET:
              {
@@ -338,7 +401,7 @@ index 75c32a067..7fdd57c56 100644
      }
  }
 diff --git a/include/llama.h b/include/llama.h
-index 2fed5826a..b54bf88f3 100644
+index 2fed5826a..c70741b18 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -227,6 +227,7 @@ extern "C" {
@@ -349,11 +412,12 @@ index 2fed5826a..b54bf88f3 100644
      };
  
      // the head on the block of a DFlash draft model
-@@ -366,6 +367,9 @@ extern "C" {
+@@ -366,6 +367,10 @@ extern "C" {
          bool no_host;         // bypass host buffer allowing extra buffers to be used
          bool no_alloc;        // only load metadata and simulate memory allocations
          bool load_mtp;        // whether to load MTP layers
 +        bool dory_precompute;
++        bool dory_ffn_mmvq;
 +        bool dory_fused_proj;
 +        bool dory_gdp_fast;
      };
@@ -453,7 +517,7 @@ index 1834aac00..19922a8b1 100644
      if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
          (model->hparams.n_layer_nextn == 0 || model->hparams.router_layer >= 0)) {
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 5d6851c25..25f96bef7 100644
+index 5d6851c25..7d19c673b 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -3523,14 +3523,25 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
@@ -485,18 +549,19 @@ index 5d6851c25..25f96bef7 100644
                          };
                      } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
                                 arch == LLM_ARCH_ZONOS3) {
-@@ -3775,6 +3786,9 @@ llama_model_params llama_model_default_params() {
+@@ -3775,6 +3786,10 @@ llama_model_params llama_model_default_params() {
          /*.no_host                     =*/ false,
          /*.no_alloc                    =*/ false,
          /*.load_mtp                    =*/ false,
 +        /*.dory_precompute             =*/ false,
++        /*.dory_ffn_mmvq               =*/ false,
 +        /*.dory_fused_proj             =*/ false,
 +        /*.dory_gdp_fast               =*/ false,
      };
  
      return result;
 diff --git a/src/models/dory2.cpp b/src/models/dory2.cpp
-index 5c2dac546..41cf1ec46 100644
+index 5c2dac546..a88bec13e 100644
 --- a/src/models/dory2.cpp
 +++ b/src/models/dory2.cpp
 @@ -1,5 +1,6 @@
@@ -732,7 +797,27 @@ index 5c2dac546..41cf1ec46 100644
          auto * scale = ggml_scale_bias(ctx0, build_linear(c.gamma, condition), 1.0f, 1.0f);
          cur = ggml_add(ctx0, ggml_mul(ctx0, cur, scale), build_linear(c.beta, condition));
          gate = ggml_scale_bias(ctx0, build_linear(c.gate, condition), 1.0f, 1.0f);
-@@ -277,11 +430,36 @@ ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml
+@@ -244,9 +397,17 @@ ggml_tensor * llama_model_dory2::graph::build_layer(llm_graph_input_mem_hybrid *
+         }
+     }
+     switch (model.pattern[model.physical[il]]) {
+-        case '-':
+-            cur = build_lora_mm(l.ffn_down, ggml_sqr(ctx0, ggml_relu(ctx0, build_lora_mm(l.ffn_up, cur))));
++        case '-': {
++            auto * activation = ggml_sqr(ctx0, ggml_relu(ctx0, build_lora_mm(l.ffn_up, cur)));
++            cb(activation, "dory_ffn_act", il);
++            cur = build_lora_mm(l.ffn_down, activation);
++            if (model.params.dory_ffn_mmvq && n_tokens == 1 && l.ffn_down->type == GGML_TYPE_Q6_K &&
++                    cur->op == GGML_OP_MUL_MAT && ggml_prec_get_src(cur, 1) == GGML_PREC_UNDEFINED) {
++                ggml_prec_set_src(cur, GGML_PREC_Q8, 1);
++                cb(cur, "dory_ffn_q8", il);
++            }
+             break;
++        }
+         case '*': {
+             auto [q, k, v] = build_qkv(l, cur, hparams.n_embd_head_k(), hparams.n_head(il), hparams.n_head_kv(il), il);
+             cur = build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(hparams.n_embd_head_k()), model.cache_layer[il]);
+@@ -277,11 +438,36 @@ ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml
      const int64_t cd = m*vd + (m + 1)*kd;
      GGML_ASSERT(ubatch.equal_seqs() && nt*ns == n_tokens);
  
@@ -774,7 +859,7 @@ index 5c2dac546..41cf1ec46 100644
      mixed = ggml_reshape_3d(ctx0, mixed, cd, nt, ns);
      auto * conv_all = inp->mctx->get_r_l(il);
      auto * state_all = inp->mctx->get_s_l(il);
-@@ -306,13 +484,19 @@ ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml
+@@ -306,13 +492,19 @@ ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml
      q = repeat_heads(q);
      k = repeat_heads(k);
  
